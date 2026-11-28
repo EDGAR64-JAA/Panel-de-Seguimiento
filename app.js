@@ -201,16 +201,53 @@ var COLUMNAS_ESPERADAS =
   'BLOQUEADO (original): Hoja1 con ZONA, Material, Centro, Sucursal, Almacen, Libre Util, Stock Bloq, Cto, Importe, FORMATO, Descripción, Departamento, Clase.\n' +
   'ROTATIVOS: SUC, ART, TEO, FIS, DIFU, DIFP, FCN, ROL (solo se siguen las sucursales 127, 331, 333, 334, 336 y 1060; la semana va de jueves a miércoles).\n' +
   'AJUSTES JD: Centro, Almacén, Fe.contabilización, Material, Texto breve de material, Clase de movimiento, Cantidad, Impte.mon.local, Documento material, Nombre del usuario. Los renglones con Centro vacío son totales de SAP y se ignoran.\n' +
-  'CHEQUEO DE MERCADO: comprobación con DOC. COMPRA, DOC.RECIBO, FACTURA, MONTO y FECHA; valija con N° DE PEDIDO, N° DE RECIBO, TEXTO, REFERENCIA, IMP. BRUTO y fecha; SAP 9200183 (comprobaciones) y 9200625 (valija) como lista .txt tabulada estilo FBL1N (Acreedor, N° doc., Clase VF, Fecha doc., Importe en ML negativo, Texto) o como .xlsx con pedido/doc. compra, recibo/doc. recibo, importe/monto y fecha. El cruce es por FACTURA (comprobaciones) o por TEXTO+REFERENCIA (valija) con |importe|; la fecha no se usa porque puede diferir entre la comprobación y SAP. Los archivos SAP .xlsx protegidos con IRM no se pueden leer: sube el .txt que exporta SAP o copias sin protección.';
+  'CHEQUEO DE MERCADO: comprobación con DOC. COMPRA, DOC.RECIBO, FACTURA, MONTO y FECHA; valija con N° DE PEDIDO, N° DE RECIBO, TEXTO, REFERENCIA, IMP. BRUTO y fecha; SAP 9200183 (comprobaciones) y 9200625 (valija) como lista .txt tabulada estilo FBL1N (Acreedor, N° doc., Clase VF, Fecha doc., Importe en ML negativo, Texto) o como .xlsx con pedido/doc. compra, recibo/doc. recibo, importe/monto y fecha. También se puede subir UN archivo combinado con hojas 9200625 (valija) y 9200183 (comprobaciones): llena los dos lados de una sola vez. El cruce es por FACTURA (comprobaciones) o por TEXTO+REFERENCIA (valija) con |importe|; la fecha no se usa porque puede diferir entre la comprobación y SAP. Diferencias de monto de $0.05 o menos por redondeo de centavos se cuentan como compensadas. Los archivos SAP .xlsx protegidos con IRM no se pueden leer: sube el .txt que exporta SAP o copias sin protección.';
+
+/* Archivo combinado de comprobaciones: hojas nombradas por acreedor con
+   columnas de comprobación (9200183: FACTURA, MONTO, DOC. COMPRA) o de
+   valija (9200625: N° DE PEDIDO, REFERENCIA, TEXTO, IMP. BRUTO). Las
+   hojas pueden venir en cualquier orden; si falta una, se carga solo la
+   presente. Devuelve {comp, filaComp, valija, filaValija, falta} o null
+   si ninguna hoja coincide. */
+function detectarCombinado(wb) {
+  var hojas = wb.SheetNames || [];
+  var comp = null, filaComp = -1, valija = null, filaValija = -1;
+  hojas.forEach(function (h) {
+    var n = String(h || '').trim();
+    if (n !== '9200183' && n !== '9200625') return;
+    var enc = buscarFilaEncabezadoCheq(wb, h);
+    if (!enc) return;
+    if (n === '9200183' && enc.kind === 'comp') { comp = h; filaComp = enc.fila; }
+    if (n === '9200625' && enc.kind === 'valija') { valija = h; filaValija = enc.fila; }
+  });
+  if (!comp && !valija) return null;
+  return { comp: comp, filaComp: filaComp, valija: valija, filaValija: filaValija,
+    falta: !comp ? '9200183 (comprobaciones)' : (!valija ? '9200625 (valija)' : null) };
+}
 
 function detectarTipo(wb, nombreArchivo) {
   var hojas = wb.SheetNames || [];
   var nombreLower = String(nombreArchivo || '').toLowerCase();
+  /* Archivo combinado de comprobaciones: se detecta por sus hojas
+     (9200625/9200183) antes que por el nombre del archivo. */
+  var comb = detectarCombinado(wb);
+  if (comb) return { tipo: 'cheq', formato: 'combinado', hojaComp: comb.comp, filaComp: comb.filaComp, hojaValija: comb.valija, filaValija: comb.filaValija, faltaHoja: comb.falta };
+  /* Un archivo con columnas de comprobación o valija nunca es SAP, aunque
+     su nombre traiga 9200183/9200625 (p. ej. el combinado renombrado):
+     la detección por nombre de SAP solo aplica si ninguna hoja trae
+     columnas de comprobación/valija. */
+  var traeCheq = false;
+  for (var i = 0; i < hojas.length; i++) {
+    var e0 = buscarFilaEncabezadoCheq(wb, hojas[i]);
+    if (e0 && (e0.kind === 'comp' || e0.kind === 'valija')) { traeCheq = true; break; }
+  }
   /* Archivos SAP de chequeo de mercado: se distinguen por el número
      (9200183 = comprobaciones, 9200625 = valija). El parseo confirma las
      columnas; si no las trae, el corte queda marcado como no reconocido. */
-  if (nombreLower.indexOf('9200183') >= 0) return { tipo: 'cheq', formato: 'sap-comp' };
-  if (nombreLower.indexOf('9200625') >= 0) return { tipo: 'cheq', formato: 'sap-valija' };
+  if (!traeCheq) {
+    if (nombreLower.indexOf('9200183') >= 0) return { tipo: 'cheq', formato: 'sap-comp' };
+    if (nombreLower.indexOf('9200625') >= 0) return { tipo: 'cheq', formato: 'sap-valija' };
+  }
   // 1) Bloqueado CONCENTRADO: hoja CONCENTRADO con V. Stock bloq.
   if (hojas.indexOf('CONCENTRADO') >= 0) {
     var cCols = encabezadosDe(wb, 'CONCENTRADO');
@@ -985,7 +1022,9 @@ function parseCheqSAPTXT(texto, formato) {
    puede diferir entre la comprobación y SAP (la valija trae 25.11 y
    SAP trae 26.11). Los documentos de compra/recibo NO existen en la
    lista SAP .txt. Los importes SAP son negativos: el cruce compara
-   valores absolutos. */
+   valores absolutos. Tolerancia de redondeo: el archivo de comprobaciones
+   redondea los montos a pesos enteros y SAP trae centavos; una diferencia
+   de $0.05 o menos con el mismo identificador se cuenta como compensada. */
 function claveCheqSap(f) {
   var base = (f.tipo === 'valija')
     ? String((f.texto || '') + (f.referencia || '')).toUpperCase().trim()
@@ -998,14 +1037,26 @@ function claveCheqRev(f) {
   return String(f.acreedor || '') + '|' + String(f.docCompra || '') + '|' + String(f.docRecibo || '') + '|' +
     String(f.fecha || '') + '|' + num(f.monto);
 }
+/* Dedupe para fusionar cortes de chequeo (p. ej. el archivo combinado con
+   el corte anterior): comprobaciones por FACTURA+MONTO, valija por
+   TEXTO+REFERENCIA+MONTO. */
+function claveFusionCheq(f) {
+  if (f.tipo === 'valija') return 'valija|' + String((f.texto || '') + (f.referencia || '')).toUpperCase().trim() + '|' + num(f.monto).toFixed(2);
+  return 'comp|' + String(f.factura || f.texto || '').toUpperCase().trim() + '|' + num(f.monto).toFixed(2);
+}
+/* El botón "Importar todo" solo aparece con más de 2 archivos en la
+   lista de pendientes de importar. */
+function mostrarBotonImportarTodo(nPendientes) { return nPendientes > 2; }
 /* Cruce de chequeo de mercado. c: {sapComp, sapVal, comp, valija} (cada una
    es una carga o null). Un renglón de comprobación/valija está en SAP
    cuando coinciden su clave (factura o texto+referencia) y |importe|; si
-   el monto difiere más de $0.01 va a "diferencia de monto". El emparejo
-   es uno a uno en orden de fecha: si una misma clave aparece varias
-   veces en SAP, cada renglón SAP solo se usa una vez y los duplicados
-   se reportan. Los renglones SAP sin comprobación cargada no son
-   pendientes: solo se cuentan en sapSinComp (informativo). */
+   el monto difiere más de $0.05 va a "diferencia de monto" (las
+   diferencias de $0.05 o menos son redondeo de centavos y se cuentan
+   como compensadas). El emparejo es uno a uno en orden de fecha: si una
+   misma clave aparece varias veces en SAP, cada renglón SAP solo se usa
+   una vez y los duplicados se reportan. Los renglones SAP sin
+   comprobación cargada no son pendientes: solo se cuentan en sapSinComp
+   (informativo). */
 function computeChequeo(c) {
   function poolDe(filas) {
     var pool = {};
@@ -1037,15 +1088,16 @@ function computeChequeo(c) {
     (filas || []).forEach(function (f) {
       var arr = pool[claveCheqSap(f)];
       if (!arr || !arr.length) { pendiente.push(f); return; }
-      /* Preferir el renglón SAP con el mismo |importe|; si no lo hay,
-         el más antiguo (uno a uno en orden de fecha). */
+      /* Preferir el renglón SAP con el mismo |importe| (tolerancia $0.05
+         por redondeo de centavos); si no lo hay, el más antiguo (uno a
+         uno en orden de fecha). */
       var idx = -1;
       for (var i = 0; i < arr.length; i++) {
-        if (Math.abs(num(arr[i].monto) - num(f.monto)) <= 0.01) { idx = i; break; }
+        if (Math.abs(num(arr[i].monto) - num(f.monto)) <= 0.05) { idx = i; break; }
       }
       if (idx < 0) idx = 0;
       var s = arr.splice(idx, 1)[0];
-      if (Math.abs(num(f.monto) - num(s.monto)) <= 0.01) compensar.push({ f: f, sap: s });
+      if (Math.abs(num(f.monto) - num(s.monto)) <= 0.05) compensar.push({ f: f, sap: s });
       else diferencia.push({ f: f, sap: s, diferencia: num(f.monto) - num(s.monto) });
     });
   }
@@ -1338,7 +1390,9 @@ if (typeof module !== 'undefined' && module.exports) {
     parseCheqComp: parseCheqComp, parseCheqValija: parseCheqValija,
     parseCheqSAP: parseCheqSAP, parseCheqSAPTXT: parseCheqSAPTXT, computeChequeo: computeChequeo,
     diasSinRegistros: diasSinRegistros, claveCheqSap: claveCheqSap,
-    claveCheqRev: claveCheqRev, resumenReversas: resumenReversas
+    claveCheqRev: claveCheqRev, resumenReversas: resumenReversas,
+    detectarCombinado: detectarCombinado, claveFusionCheq: claveFusionCheq,
+    mostrarBotonImportarTodo: mostrarBotonImportarTodo
   };
 }
 
@@ -1347,6 +1401,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 var state = { cargas: [], seguimiento: {}, perecederos: PERECEDEROS_INICIAL.slice(), clasificaciones: {}, cheqReversas: {} };
 var pendientes = [];
+var resumenTodo = null; /* resumen de la última importación masiva */
 var tabActual = 'merma';
 var soloFPTransf = false; /* filtro del detalle por artículo de transferencias: solo fuera de política */
 var ajusSuc = null; /* sucursal seleccionada (global) en Ajustes JD */
@@ -1390,7 +1445,11 @@ function nombreTipo(tipo) {
 }
 function ultimaCargaFormato(tipo, formato) {
   var cs = state.cargas.filter(function (c) { return c.tipo === tipo && c.formato === formato; });
-  cs.sort(function (a, b) { return (a.fechaCorte < b.fechaCorte) ? 1 : -1; });
+  cs.sort(function (a, b) {
+    if (a.fechaCorte !== b.fechaCorte) return (a.fechaCorte < b.fechaCorte) ? 1 : -1;
+    /* Misma fecha de corte: gana el corte cargado más reciente. */
+    return (String(a.fechaCarga || '') < String(b.fechaCarga || '')) ? 1 : -1;
+  });
   return cs.length ? cs[0] : null;
 }
 
@@ -1990,7 +2049,7 @@ function renderChequeo() {
   var cSapV = ultimaCargaFormato('cheq', 'sap-valija');
   if (!cComp && !cVal && !cSapC && !cSapV) {
     info.textContent = '';
-    el.innerHTML = '<p class="vacio">Aún no hay archivos de chequeo de mercado. Sube los 4 archivos arriba: SAP comprobaciones (9200183), SAP valija (9200625), Comprobación Chequeo y Valija.</p>';
+    el.innerHTML = '<p class="vacio">Aún no hay archivos de chequeo de mercado. Sube 3 archivos: SAP comprobaciones (9200183), SAP valija (9200625) y el combinado de comprobaciones (hojas 9200625 y 9200183); o los 4 archivos por separado (Comprobación Chequeo y Valija).</p>';
     return;
   }
   var p = computeChequeo({ sapComp: cSapC, sapVal: cSapV, comp: cComp, valija: cVal });
@@ -2031,22 +2090,26 @@ function renderChequeo() {
      pendientes, solo se cuentan (informativo). Duplicados de clave SAP. */
   if (p.sapSinComp && p.sapSinComp.n) html += '<p class="hint">SAP trae además ' + p.sapSinComp.n + ' registros sin comprobación cargada (' + fmtDinero(p.sapSinComp.total) + ') de días anteriores.</p>';
   if (p.nSapDuplicados) html += '<p class="hint">' + p.nSapDuplicados + ' renglones SAP comparten la misma clave (Texto + importe); se emparejaron uno a uno en orden de fecha.</p>';
-  /* 3. Para compensar */
+  /* 3. Para compensar (con el monto SAP y la diferencia en centavos:
+     las diferencias de $0.05 o menos son redondeo y ya se cuentan aquí). */
   html += '<h3>Para compensar — sí están en SAP</h3>';
   if (!p.compensar.length) {
     html += '<p class="hint">Nada por compensar todavía. ' + (p.haySap ? 'Ningún renglón de comprobación o valija coincide con SAP.' : 'Sube los archivos SAP para hacer el cruce.') + '</p>';
   } else {
     var compRows = p.compensar.map(function (x) {
-      return '<tr><td>' + fmtFecha(x.f.fecha) + '</td><td>' + esc(x.f.docCompra) + '</td><td>' + esc(x.f.docRecibo) + '</td><td>' + esc(x.f.acreedor) + '</td><td>' + esc(x.f.tipo === 'comp' ? ((x.f.factura || '') + (x.f.competencia ? ' · ' + x.f.competencia : '')) : (((x.f.texto || '') + (x.f.referencia || '')) || x.f.factura || '')) + '</td><td class="num">' + fmtDinero(x.f.monto) + '</td><td>✓</td></tr>';
+      var etiqueta = esc(x.f.tipo === 'comp' ? ((x.f.factura || '') + (x.f.competencia ? ' · ' + x.f.competencia : '')) : (((x.f.texto || '') + (x.f.referencia || '')) || x.f.factura || ''));
+      if (x.f.origen === 'anterior') etiqueta += ' <span class="rev-tag">corte anterior</span>';
+      var difComp = num(x.f.monto) - num(x.sap.monto);
+      return '<tr><td>' + fmtFecha(x.f.fecha) + '</td><td>' + esc(x.f.docCompra) + '</td><td>' + esc(x.f.docRecibo) + '</td><td>' + esc(x.f.acreedor) + '</td><td>' + etiqueta + '</td><td class="num">' + fmtDinero(x.f.monto) + '</td><td class="num">' + fmtDinero(x.sap.monto) + '</td><td class="num">' + fmtDifp(difComp) + '</td></tr>';
     }).join('');
     html += tablaHTML(
-      [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Factura / Texto' }, { t: 'Monto', num: true }, { t: '' }],
-      compRows, '<td>Total</td><td></td><td></td><td></td><td></td><td class="num">' + fmtDinero(p.totalCompensar) + '</td><td></td>');
+      [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Factura / Texto' }, { t: 'Monto comprobación', num: true }, { t: 'Monto SAP', num: true }, { t: 'Dif.', num: true }],
+      compRows, '<td>Total</td><td></td><td></td><td></td><td></td><td class="num">' + fmtDinero(p.totalCompensar) + '</td><td></td><td></td>');
   }
   /* 4. Diferencia de monto */
   html += '<h3>Diferencia de monto</h3>';
   if (!p.diferencia.length) {
-    html += '<p class="hint">Sin diferencias de monto: todos los documentos que coinciden en SAP tienen el mismo importe.</p>';
+    html += '<p class="hint">Sin diferencias de monto: todos los documentos que coinciden en SAP tienen el mismo importe (las diferencias de centavos por redondeo ya se cuentan como compensadas).</p>';
   } else {
     var difRows = p.diferencia.map(function (x) {
       return '<tr><td>' + fmtFecha(x.f.fecha) + '</td><td>' + esc(x.f.docCompra) + '</td><td>' + esc(x.f.docRecibo) + '</td><td>' + esc(x.f.acreedor) + '</td><td class="num">' + fmtDinero(x.f.monto) + '</td><td class="num">' + fmtDinero(x.sap.monto) + '</td><td class="num">' + fmtDifp(x.diferencia) + '</td></tr>';
@@ -2066,7 +2129,9 @@ function renderChequeo() {
       var btn = esRev
         ? '<span class="rev-tag">REVERSA</span> <button class="btn-rev" data-rev="' + esc(k) + '" type="button">Quitar reversa</button>'
         : '<button class="btn-rev" data-rev="' + esc(k) + '" type="button">Marcar como Reversa</button>';
-      return '<tr><td>' + fmtFecha(x.fecha) + '</td><td>' + esc(x.docCompra) + '</td><td>' + esc(x.docRecibo) + '</td><td>' + esc(x.acreedor) + '</td><td>' + esc(x.tipo === 'comp' ? ((x.factura || '') + (x.competencia ? ' · ' + x.competencia : '')) : (((x.texto || '') + (x.referencia || '')) || x.factura || '')) + '</td><td class="num">' + fmtDinero(x.monto) + '</td><td>' + btn + '</td></tr>';
+      var etiquetaP = esc(x.tipo === 'comp' ? ((x.factura || '') + (x.competencia ? ' · ' + x.competencia : '')) : (((x.texto || '') + (x.referencia || '')) || x.factura || ''));
+      if (x.origen === 'anterior') etiquetaP += ' <span class="rev-tag">corte anterior</span>';
+      return '<tr><td>' + fmtFecha(x.fecha) + '</td><td>' + esc(x.docCompra) + '</td><td>' + esc(x.docRecibo) + '</td><td>' + esc(x.acreedor) + '</td><td>' + etiquetaP + '</td><td class="num">' + fmtDinero(x.monto) + '</td><td>' + btn + '</td></tr>';
     }).join('');
     html += tablaHTML(
       [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Factura / Texto' }, { t: 'Monto', num: true }, { t: 'Reversa' }],
@@ -2132,6 +2197,38 @@ function leerArchivo(file) {
         var wb = XLSX.read(e.target.result, { type: 'array', cellDates: true });
         var det = detectarTipo(wb, file.name);
         if (!det.tipo) { resolve({ nombre: file.name, error: det.error }); return; }
+        /* Archivo combinado de comprobaciones: un solo archivo llena los
+           dos lados (valija + comprobaciones). Devuelve un arreglo con
+           un pendiente por lado presente; procesarArchivos los agrega
+           todos a la lista. */
+        if (det.tipo === 'cheq' && det.formato === 'combinado') {
+          var salidas = [];
+          var advFalta = det.faltaHoja ? 'Falta la hoja ' + det.faltaHoja + ' en el archivo combinado; solo se cargó la parte presente.' : null;
+          if (det.hojaValija) {
+            var metaV = metaCheqDe(wb, det.hojaValija, det.filaValija);
+            var filasV = parseCheqValija(filasDesdeEncabezado(wb, det.hojaValija, det.filaValija), metaV.sucursal);
+            if (filasV.length) salidas.push({
+              id: 'p' + Date.now() + 'v' + Math.floor(Math.random() * 1000),
+              nombre: file.name, tipo: 'cheq', formato: 'valija',
+              fechaCorte: sugerirCorte(file.name, filasV.map(function (f) { return f.fecha; })),
+              filas: filasV, resumenHoja: null, advertencia: advFalta,
+              meta: metaV, formatoNoReconocido: false, encabezados: null, combinado: true
+            });
+          }
+          if (det.hojaComp) {
+            var filasC = parseCheqComp(filasDesdeEncabezado(wb, det.hojaComp, det.filaComp));
+            if (filasC.length) salidas.push({
+              id: 'p' + Date.now() + 'c' + Math.floor(Math.random() * 1000),
+              nombre: file.name, tipo: 'cheq', formato: 'comp',
+              fechaCorte: sugerirCorte(file.name, filasC.map(function (f) { return f.fecha; })),
+              filas: filasC, resumenHoja: null, advertencia: advFalta,
+              meta: null, formatoNoReconocido: false, encabezados: null, combinado: true
+            });
+          }
+          if (!salidas.length) { resolve({ nombre: file.name, error: 'El archivo combinado no trae renglones con datos en sus hojas 9200625/9200183.' }); return; }
+          resolve(salidas);
+          return;
+        }
         var filas = [], fechas = [], advertencia = null, resumenHoja = null, meta = null, formatoNoReconocido = false, encabezadosSap = null;
         if (det.tipo === 'cheq' && (det.formato === 'comp' || det.formato === 'valija')) {
           var filasCheq = filasDesdeEncabezado(wb, det.hoja, det.filaEnc);
@@ -2229,8 +2326,14 @@ function resumenPendiente(p) {
 
 function renderPendientes() {
   var el = $('pendientes');
-  if (!pendientes.length) { el.innerHTML = ''; return; }
-  el.innerHTML = pendientes.map(function (p) {
+  var html = '';
+  if (mostrarBotonImportarTodo(pendientes.length)) {
+    html += '<div class="acciones" style="margin-bottom:8px"><button class="btn btn-primary" data-importar-todo type="button">Importar todo (' + pendientes.length + ' archivos)</button></div>' +
+      '<p class="hint">Importa todos los archivos de la lista, cada uno como su propio corte con su fecha de corte. Los que tengan error se saltan sin detener los demás.</p>';
+  }
+  if (resumenTodo) html += '<div class="pendiente"><h3>Importación terminada</h3><div>' + resumenTodo + '</div></div>';
+  if (!pendientes.length) { el.innerHTML = html; return; }
+  el.innerHTML = html + pendientes.map(function (p) {
     if (p.error) {
       return '<div class="pendiente"><h3>' + esc(p.nombre) + '</h3><div class="error">' + esc(p.error).replace(/\n/g, '<br>') + '</div>' +
         '<div class="acciones"><button class="btn" data-quitar="' + p.id + '" type="button">Quitar</button></div></div>';
@@ -2245,16 +2348,46 @@ function renderPendientes() {
   }).join('');
 }
 
-function importarPendiente(id) {
+function importarPendiente(id, fechaCorteForzada) {
   var p = pendientes.find(function (x) { return x.id === id; });
   if (!p || p.error) return;
   var input = document.querySelector('[data-corte="' + id + '"]');
-  var fechaCorte = (input && input.value) ? input.value : p.fechaCorte;
+  var fechaCorte = fechaCorteForzada || ((input && input.value) ? input.value : p.fechaCorte);
+  /* Archivo combinado: el corte nuevo no cubre fechas posteriores a su
+     última fecha; los renglones del corte anterior con fecha posterior
+     se conservan (no se pierden), sin duplicar los que ya trae el
+     archivo nuevo. Se marcan con origen 'anterior'. */
+  var filasFinal = p.filas.slice();
+  if (p.combinado) {
+    var prevs = state.cargas.filter(function (c) { return c.tipo === 'cheq' && c.formato === p.formato; });
+    prevs.sort(function (a, b) { return (a.fechaCorte < b.fechaCorte) ? 1 : -1; });
+    var prev = prevs.length ? prevs[0] : null;
+    if (prev) {
+      var maxF = '';
+      filasFinal.forEach(function (f) { if (f.fecha && f.fecha > maxF) maxF = f.fecha; });
+      var claves = {};
+      filasFinal.forEach(function (f) { claves[claveFusionCheq(f)] = true; });
+      prev.filas.forEach(function (f) {
+        if (f.fecha && maxF && f.fecha > maxF && !claves[claveFusionCheq(f)]) {
+          var g = {};
+          Object.keys(f).forEach(function (k) { g[k] = f[k]; });
+          g.origen = 'anterior';
+          filasFinal.push(g);
+          claves[claveFusionCheq(g)] = true;
+          if (g.fecha > fechaCorte) fechaCorte = g.fecha;
+        }
+      });
+    }
+    /* El corte nuevo reemplaza al anterior: su fecha de corte no puede
+       ser anterior a la del corte que reemplaza, o el panel seguiría
+       mostrando el corte viejo (que tiene fecha de corte posterior). */
+    if (prev && prev.fechaCorte && prev.fechaCorte > fechaCorte) fechaCorte = prev.fechaCorte;
+  }
   state.cargas.push({
     id: 'c' + Date.now() + Math.floor(Math.random() * 1000),
     tipo: p.tipo, formato: p.formato, nombre: p.nombre,
     fechaCorte: fechaCorte, fechaCarga: new Date().toISOString(),
-    filas: p.filas, resumenHoja: p.resumenHoja || null, advertencia: p.advertencia || null,
+    filas: filasFinal, resumenHoja: p.resumenHoja || null, advertencia: p.advertencia || null,
     meta: p.meta || null, formatoNoReconocido: !!p.formatoNoReconocido, encabezados: p.encabezados || null
   });
   // Máximo 12 cortes por tipo para no llenar el localStorage
@@ -2272,16 +2405,46 @@ function importarPendiente(id) {
 }
 
 async function procesarArchivos(files) {
+  resumenTodo = null;
   for (var i = 0; i < files.length; i++) {
     var f = files[i];
     if (!/\.xlsx?$/i.test(f.name) && !/\.txt$/i.test(f.name)) { toast('El archivo ' + f.name + ' no es Excel (.xlsx) ni lista SAP (.txt).'); continue; }
     try {
       var p = await leerArchivo(f);
-      p.id = p.id || ('p' + Date.now() + i);
-      pendientes.push(p);
+      /* El archivo combinado devuelve un pendiente por lado (valija +
+         comprobaciones); los demás devuelven uno solo. */
+      var lista = Array.isArray(p) ? p : [p];
+      lista.forEach(function (x) { x.id = x.id || ('p' + Date.now() + i); pendientes.push(x); });
     } catch (e) { pendientes.push({ id: 'p' + Date.now() + i, nombre: f.name, error: 'No se pudo leer el archivo: ' + e.message }); }
   }
   renderPendientes();
+}
+
+/* Importa todos los pendientes de una vez (solo visible con más de 2
+   archivos). Los que traen error se saltan sin detener los demás; al
+   final se muestra el resumen. El archivo combinado crea sus dos
+   cortes (valija + comprobaciones). */
+function importarTodo() {
+  if (!mostrarBotonImportarTodo(pendientes.length)) return;
+  var lista = pendientes.slice();
+  var fechas = {};
+  lista.forEach(function (p) {
+    var inp = document.querySelector('[data-corte="' + p.id + '"]');
+    if (inp && inp.value) fechas[p.id] = inp.value;
+  });
+  var ok = [], saltados = [];
+  lista.forEach(function (p) {
+    if (p.error) { saltados.push({ nombre: p.nombre, razon: p.error }); return; }
+    try { importarPendiente(p.id, fechas[p.id]); ok.push(p); }
+    catch (e) { saltados.push({ nombre: p.nombre, razon: (e && e.message) || 'Error al importar.' }); }
+  });
+  var html = '<p><strong>Importados: ' + ok.length + '.</strong>' +
+    (ok.length ? ' ' + ok.map(function (p) { return esc(p.nombre) + ' (' + esc(p.formato) + ')'; }).join(', ') + '.' : '') + '</p>';
+  if (saltados.length) html += '<p><strong>Saltados: ' + saltados.length + '.</strong> ' +
+    saltados.map(function (s) { return esc(s.nombre) + ' — ' + esc(s.razon); }).join('; ') + '</p>';
+  resumenTodo = html;
+  renderPendientes();
+  toast('Importación terminada: ' + ok.length + ' importados, ' + saltados.length + ' saltados.');
 }
 
 /* ---- eventos ---- */
@@ -2318,6 +2481,8 @@ function init() {
     if (am) { ajusModo = am.getAttribute('data-ajus-modo'); renderAjustes(); return; }
     var imp = e.target.closest('[data-importar]');
     if (imp) { importarPendiente(imp.getAttribute('data-importar')); return; }
+    var todo = e.target.closest('[data-importar-todo]');
+    if (todo) { importarTodo(); return; }
     var q = e.target.closest('[data-quitar]');
     if (q) { pendientes = pendientes.filter(function (x) { return x.id !== q.getAttribute('data-quitar'); }); renderPendientes(); return; }
     var b = e.target.closest('[data-borrar]');
