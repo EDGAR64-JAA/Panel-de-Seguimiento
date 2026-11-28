@@ -87,11 +87,11 @@ main { max-width: 960px; margin: 0 auto; padding: 12px 12px 24px; }
 .tab.active { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
 
 /* Identidad única azul / blanco / naranja para todo el panel */
-#tab-merma, #tab-transf, #tab-bloq, #tab-rot, #tab-ajus { border-top: 4px solid #1d4ed8; }
-#tab-merma h2, #tab-transf h2, #tab-bloq h2, #tab-rot h2, #tab-ajus h2 { color: #1d4ed8; }
-#tab-merma th, #tab-transf th, #tab-bloq th, #tab-rot th, #tab-ajus th { background: #1d4ed8; }
-#tab-merma .total-card, #tab-transf .total-card, #tab-bloq .total-card, #tab-rot .total-card, #tab-ajus .total-card { background: #eff6ff; border-color: #bfdbfe; }
-#tab-merma .total-card.destacado, #tab-transf .total-card.destacado, #tab-bloq .total-card.destacado, #tab-rot .total-card.destacado, #tab-ajus .total-card.destacado { background: linear-gradient(135deg, #1e40af, #1d4ed8); border-color: #1e40af; }
+#tab-merma, #tab-transf, #tab-bloq, #tab-rot, #tab-ajus, #tab-cheq { border-top: 4px solid #1d4ed8; }
+#tab-merma h2, #tab-transf h2, #tab-bloq h2, #tab-rot h2, #tab-ajus h2, #tab-cheq h2 { color: #1d4ed8; }
+#tab-merma th, #tab-transf th, #tab-bloq th, #tab-rot th, #tab-ajus th, #tab-cheq th { background: #1d4ed8; }
+#tab-merma .total-card, #tab-transf .total-card, #tab-bloq .total-card, #tab-rot .total-card, #tab-ajus .total-card, #tab-cheq .total-card { background: #eff6ff; border-color: #bfdbfe; }
+#tab-merma .total-card.destacado, #tab-transf .total-card.destacado, #tab-bloq .total-card.destacado, #tab-rot .total-card.destacado, #tab-ajus .total-card.destacado, #tab-cheq .total-card.destacado { background: linear-gradient(135deg, #1e40af, #1d4ed8); border-color: #1e40af; }
 
 /* Tarjetas de totales */
 .totales { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 10px 0; }
@@ -246,3 +246,29 @@ select.sel-clas.val-rebote { border-color: #1d4ed8; background: #eff6ff; color: 
   color: #c2410c;
 }
 .jd-contador.activo { background: #ea580c; border-color: #ea580c; color: #fff; }
+
+/* ---- chequeo de mercado ---- */
+#tab-cheq .cheq-dias { border: 2px solid #ea580c; border-radius: 10px; padding: 12px; margin: 10px 0 14px; background: #fff7ed; }
+#tab-cheq .cheq-dias .fp-titulo { color: #c2410c; margin: 0 0 8px; font-size: 16px; }
+#tab-cheq .cheq-dias p { margin: 4px 0; }
+.rev-tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 20px;
+  font-size: 11px;
+  font-weight: 800;
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+.btn-rev {
+  padding: 4px 10px;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  border-radius: 20px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #c2410c;
+  cursor: pointer;
+  white-space: nowrap;
+}

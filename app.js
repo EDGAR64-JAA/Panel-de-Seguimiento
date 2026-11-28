@@ -90,6 +90,107 @@ function tiene(cols, nombre) {
   return cols.some(function (c) { return c.toLowerCase() === nombre.toLowerCase(); });
 }
 
+/* ---------------- chequeo de mercado: columnas flexibles ---------------- */
+/* Normaliza un nombre de columna para comparar sin acentos ni puntuación. */
+function normCol(s) {
+  return String(s === null || s === undefined ? '' : s).toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[°º]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+/* Valor de un renglón buscando la columna por cualquiera de sus variantes. */
+function valDe(r, variantes) {
+  var keys = Object.keys(r || {});
+  for (var i = 0; i < keys.length; i++) {
+    var n = normCol(keys[i]);
+    for (var j = 0; j < variantes.length; j++) if (n === normCol(variantes[j])) return r[keys[i]];
+  }
+  return undefined;
+}
+function filasArray(wb, nombreHoja) {
+  var ws = wb.Sheets[nombreHoja];
+  if (!ws) return [];
+  return XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true });
+}
+/* Busca en una hoja la fila de encabezados de chequeo (puede estar a mitad
+   de hoja, como en los .xls de comprobación/valija). Devuelve
+   {fila, cols, kind} con kind 'comp' | 'valija' | 'sap', o null. */
+function buscarFilaEncabezadoCheq(wb, nombreHoja) {
+  var rows = filasArray(wb, nombreHoja);
+  for (var i = 0; i < rows.length; i++) {
+    var norms = rows[i].map(function (c) { return normCol(c); });
+    var tieneDocCompra = norms.indexOf('doc compra') >= 0 || norms.indexOf('documento compra') >= 0 || norms.indexOf('documento de compra') >= 0;
+    var tieneDocRecibo = norms.indexOf('doc recibo') >= 0 || norms.indexOf('documento recibo') >= 0 || norms.indexOf('documento de recibo') >= 0;
+    var tienePedido = norms.indexOf('pedido') >= 0 || norms.indexOf('n de pedido') >= 0 || norms.indexOf('num de pedido') >= 0 || norms.indexOf('numero de pedido') >= 0 || norms.indexOf('no de pedido') >= 0;
+    var tieneRecibo = norms.indexOf('recibo') >= 0 || norms.indexOf('n de recibo') >= 0 || norms.indexOf('num de recibo') >= 0 || norms.indexOf('numero de recibo') >= 0 || norms.indexOf('no de recibo') >= 0;
+    var tieneMonto = norms.indexOf('monto') >= 0 || norms.indexOf('importe') >= 0 || norms.indexOf('imp bruto') >= 0 || norms.indexOf('importe bruto') >= 0;
+    if (tieneDocCompra && tieneDocRecibo) return { fila: i, cols: rows[i], kind: 'comp' };
+    if (tienePedido && tieneRecibo && tieneMonto) {
+      var esValija = norms.indexOf('emisor fact') >= 0 || norms.indexOf('texto') >= 0 || norms.indexOf('referencia') >= 0;
+      return { fila: i, cols: rows[i], kind: esValija ? 'valija' : 'sap' };
+    }
+    if (tienePedido && tieneRecibo) return { fila: i, cols: rows[i], kind: 'sap' };
+  }
+  return null;
+}
+/* Renglones de una hoja a partir de su fila de encabezados. Los encabezados
+   duplicados o vacíos se vuelven __colN para no perder valores. */
+function filasDesdeEncabezado(wb, nombreHoja, filaEnc) {
+  var rows = filasArray(wb, nombreHoja);
+  if (filaEnc >= rows.length) return [];
+  var vistos = {};
+  var cols = rows[filaEnc].map(function (c, j) {
+    var s = String(c === null || c === undefined ? '' : c).trim();
+    if (!s || vistos[s]) s = '__col' + j;
+    vistos[s] = true;
+    return s;
+  });
+  var out = [];
+  for (var i = filaEnc + 1; i < rows.length; i++) {
+    var r = rows[i], o = {}, vacia = true;
+    cols.forEach(function (c, j) {
+      var v = (r[j] === undefined || r[j] === null) ? '' : r[j];
+      o[c] = v;
+      if (v !== '' && v !== null && v !== undefined) vacia = false;
+    });
+    if (!vacia) out.push(o);
+  }
+  return out;
+}
+/* Datos del bloque superior de un archivo de chequeo (SUC, NOMBRE, CUENTA)
+   que están antes de la fila de encabezados. Se lee celda por celda para
+   no mezclar el nombre con la cuenta que viene después. */
+function metaCheqDe(wb, nombreHoja, filaEnc) {
+  var rows = filasArray(wb, nombreHoja);
+  var out = { sucursal: '', nombre: '', cuenta: '' };
+  for (var i = 0; i < filaEnc && i < rows.length; i++) {
+    var cells = rows[i];
+    for (var j = 0; j < cells.length; j++) {
+      var c = String(cells[j] === null || cells[j] === undefined ? '' : cells[j]).trim();
+      var m;
+      if (!out.sucursal && (m = c.match(/SUC[:\s]*(\d{3,4})/i))) out.sucursal = m[1];
+      if (!out.cuenta && (m = c.match(/CUENTA[:\s]*(\d+)/i))) out.cuenta = m[1];
+      if (!out.nombre && /^NOMBRE:/i.test(c)) {
+        var resto = c.replace(/^NOMBRE:/i, '').trim();
+        if (resto) out.nombre = resto;
+        else {
+          for (var k = j + 1; k < cells.length; k++) {
+            var nx = String(cells[k] === null || cells[k] === undefined ? '' : cells[k]).trim();
+            if (nx) { out.nombre = nx; break; }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+/* Un documento válido es un número de al menos 6 dígitos (doc. compra,
+   doc. recibo, pedido). Descarta renglones como el conteo "4" de la valija
+   o las filas de totales. */
+function esDocValido(s) {
+  var d = String(s === null || s === undefined ? '' : s).replace(/\D/g, '');
+  return d.length >= 6;
+}
+
 /* ---------------- detección por columnas ---------------- */
 var COLUMNAS_ESPERADAS =
   'MERMA: Centro, Fecha de entrada, Documento material, Material, Texto breve material, Ctd.en UM entrada, Costo Unitario, Costo Total.\n' +
@@ -99,10 +200,17 @@ var COLUMNAS_ESPERADAS =
   'BLOQUEADO (CONCENTRADO): hoja CONCENTRADO con Centro, Material, EAN/UPC, Denomin., Unidad, Jerarquía 2, Almacén, Bloqueado, V. Stock bloq. (y hoja RESUMEN con Centro, Importe bloqueado).\n' +
   'BLOQUEADO (original): Hoja1 con ZONA, Material, Centro, Sucursal, Almacen, Libre Util, Stock Bloq, Cto, Importe, FORMATO, Descripción, Departamento, Clase.\n' +
   'ROTATIVOS: SUC, ART, TEO, FIS, DIFU, DIFP, FCN, ROL (solo se siguen las sucursales 127, 331, 333, 334, 336 y 1060; la semana va de jueves a miércoles).\n' +
-  'AJUSTES JD: Centro, Almacén, Fe.contabilización, Material, Texto breve de material, Clase de movimiento, Cantidad, Impte.mon.local, Documento material, Nombre del usuario. Los renglones con Centro vacío son totales de SAP y se ignoran.';
+  'AJUSTES JD: Centro, Almacén, Fe.contabilización, Material, Texto breve de material, Clase de movimiento, Cantidad, Impte.mon.local, Documento material, Nombre del usuario. Los renglones con Centro vacío son totales de SAP y se ignoran.\n' +
+  'CHEQUEO DE MERCADO: comprobación con DOC. COMPRA, DOC.RECIBO, FACTURA, MONTO y FECHA; valija con N° DE PEDIDO, N° DE RECIBO, IMP. BRUTO y fecha; SAP 9200183 (comprobaciones) y 9200625 (valija) con pedido/doc. compra, recibo/doc. recibo, importe/monto y fecha. Los archivos SAP protegidos con IRM no se pueden leer: sube copias sin protección.';
 
-function detectarTipo(wb) {
+function detectarTipo(wb, nombreArchivo) {
   var hojas = wb.SheetNames || [];
+  var nombreLower = String(nombreArchivo || '').toLowerCase();
+  /* Archivos SAP de chequeo de mercado: se distinguen por el número
+     (9200183 = comprobaciones, 9200625 = valija). El parseo confirma las
+     columnas; si no las trae, el corte queda marcado como no reconocido. */
+  if (nombreLower.indexOf('9200183') >= 0) return { tipo: 'cheq', formato: 'sap-comp' };
+  if (nombreLower.indexOf('9200625') >= 0) return { tipo: 'cheq', formato: 'sap-valija' };
   // 1) Bloqueado CONCENTRADO: hoja CONCENTRADO con V. Stock bloq.
   if (hojas.indexOf('CONCENTRADO') >= 0) {
     var cCols = encabezadosDe(wb, 'CONCENTRADO');
@@ -122,6 +230,21 @@ function detectarTipo(wb) {
   // 3) Por columnas en cualquier hoja
   for (var i = 0; i < hojas.length; i++) {
     var cols = encabezadosDe(wb, hojas[i]);
+    /* Chequeo de mercado: los encabezados pueden estar a mitad de hoja
+       (los .xls de comprobación/valija traen un bloque superior con
+       nombre, cuenta o sucursal). Se busca la fila de encabezados. */
+    var encCheq = buscarFilaEncabezadoCheq(wb, hojas[i]);
+    if (encCheq) {
+      if (encCheq.kind === 'comp') return { tipo: 'cheq', formato: 'comp', hoja: hojas[i], filaEnc: encCheq.fila };
+      if (encCheq.kind === 'valija') return { tipo: 'cheq', formato: 'valija', hoja: hojas[i], filaEnc: encCheq.fila };
+      /* kind 'sap': SAP sin número en el nombre. Se distingue por columnas:
+         emisor/texto/referencia -> valija; factura/competencia/motivo ->
+         comprobaciones; sin pista, comprobaciones con advertencia. */
+      var sapCols = encCheq.cols.map(function (c) { return normCol(c); });
+      var esValijaSAP = sapCols.indexOf('emisor fact') >= 0 || sapCols.indexOf('texto') >= 0 || sapCols.indexOf('referencia') >= 0;
+      var esCompSAP = sapCols.indexOf('factura') >= 0 || sapCols.indexOf('competencia') >= 0 || sapCols.indexOf('motivo') >= 0;
+      return { tipo: 'cheq', formato: esValijaSAP ? 'sap-valija' : 'sap-comp', hoja: hojas[i], filaEnc: encCheq.fila, sapAmbiguo: !esValijaSAP && !esCompSAP };
+    }
     if (!cols.length) continue;
     // Rotativos: conteos por sucursal (SUC, ART, TEO, FIS, DIFU, DIFP, FCN, ROL).
     // La hoja que sube el usuario ya no trae Hoja2; todo se calcula de esta hoja.
@@ -697,6 +820,175 @@ function parseAjustes(filas) {
   return out;
 }
 
+/* ---------------- chequeo de mercado ---------------- */
+/* Comprobación de chequeo: DOC. COMPRA, DOC.RECIBO, FACTURA, MONTO, FECHA.
+   La fila de TOTAL y las firmas no traen documentos y se ignoran. */
+function parseCheqComp(filas) {
+  var out = [];
+  filas.forEach(function (r) {
+    var docCompra = str(valDe(r, ['DOC. COMPRA', 'DOC COMPRA', 'DOCUMENTO COMPRA', 'DOCUMENTO DE COMPRA']));
+    var docRecibo = str(valDe(r, ['DOC.RECIBO', 'DOC RECIBO', 'DOCUMENTO RECIBO', 'DOCUMENTO DE RECIBO']));
+    if (!esDocValido(docCompra) && !esDocValido(docRecibo)) return;
+    out.push({
+      tipo: 'comp',
+      fecha: parseFecha(valDe(r, ['FECHA'])),
+      docCompra: docCompra, docRecibo: docRecibo,
+      factura: str(valDe(r, ['FACTURA'])),
+      competencia: str(valDe(r, ['COMPETENCIA'])),
+      motivo: str(valDe(r, ['MOTIVO'])),
+      texto: '',
+      monto: num(valDe(r, ['MONTO', 'IMPORTE'])),
+      acreedor: '9200183',
+      sucursal: '', tarjeta: ''
+    });
+  });
+  return out;
+}
+/* Valija: N° DE PEDIDO, N° DE RECIBO, EMISOR FACT, TEXTO, IMP. BRUTO.
+   La fecha viene en una columna sin encabezado (después de IMP. BRUTO):
+   se busca un valor de texto con formato de fecha en el renglón. */
+function parseCheqValija(filas, sucursal) {
+  var out = [];
+  filas.forEach(function (r) {
+    var docCompra = str(valDe(r, ['N° DE PEDIDO', 'N. DE PEDIDO', 'NUM. DE PEDIDO', 'NÚM. DE PEDIDO', 'PEDIDO']));
+    var docRecibo = str(valDe(r, ['N° DE RECIBO', 'N. DE RECIBO', 'NUM. DE RECIBO', 'RECIBO']));
+    if (!esDocValido(docCompra) && !esDocValido(docRecibo)) return; /* fila de TOTAL o del conteo */
+    var fecha = parseFecha(valDe(r, ['FECHA']));
+    if (!fecha) {
+      Object.keys(r).forEach(function (k) {
+        if (fecha) return;
+        var v = r[k];
+        if (typeof v === 'string' && /^\d{1,2}[.\/]\d{1,2}[.\/]\d{4}/.test(v.trim())) fecha = parseFecha(v);
+        else if (v instanceof Date) fecha = parseFecha(v);
+      });
+    }
+    out.push({
+      tipo: 'valija',
+      fecha: fecha,
+      docCompra: docCompra, docRecibo: docRecibo,
+      factura: str(valDe(r, ['EMISOR FACT', 'EMISOR'])),
+      competencia: '',
+      motivo: '',
+      texto: str(valDe(r, ['TEXTO'])),
+      monto: num(valDe(r, ['IMP. BRUTO', 'IMP BRUTO', 'IMPORTE', 'MONTO'])),
+      acreedor: '9200625',
+      sucursal: sucursal || '',
+      tarjeta: str(valDe(r, ['N. DE TARJETA', 'N DE TARJETA', 'TARJETA']))
+    });
+  });
+  return out;
+}
+/* SAP de chequeo: parseo flexible por nombre de columna (insensible a
+   mayúsculas y acentos). Devuelve {reconocido, filas, encabezados}. Si el
+   archivo no trae columnas reconocibles, el corte se marca como formato
+   no reconocido mostrando los encabezados que trae. */
+function parseCheqSAP(wb, formato) {
+  var tipo = formato === 'sap-valija' ? 'valija' : 'comp';
+  var acreedorDef = formato === 'sap-valija' ? '9200625' : '9200183';
+  var hojas = wb.SheetNames || [];
+  var encabezados = [];
+  for (var h = 0; h < hojas.length; h++) {
+    var rows = filasArray(wb, hojas[h]);
+    if (!encabezados.length) {
+      for (var ri = 0; ri < rows.length; ri++) {
+        var noVacia = rows[ri].map(function (c) { return String(c === null || c === undefined ? '' : c).trim(); }).filter(function (c) { return !!c; });
+        if (noVacia.length) { encabezados = noVacia; break; }
+      }
+    }
+    var enc = buscarFilaEncabezadoCheq(wb, hojas[h]);
+    if (!enc) continue;
+    var filas = filasDesdeEncabezado(wb, hojas[h], enc.fila);
+    var out = [];
+    filas.forEach(function (r) {
+      var docCompra = str(valDe(r, ['PEDIDO', 'N° DE PEDIDO', 'N. DE PEDIDO', 'NUM. DE PEDIDO', 'DOC. COMPRA', 'DOC COMPRA', 'DOCUMENTO COMPRA', 'DOCUMENTO DE COMPRA']));
+      var docRecibo = str(valDe(r, ['RECIBO', 'N° DE RECIBO', 'N. DE RECIBO', 'NUM. DE RECIBO', 'DOC.RECIBO', 'DOC RECIBO', 'DOCUMENTO RECIBO']));
+      if (!esDocValido(docCompra) && !esDocValido(docRecibo)) return;
+      out.push({
+        tipo: tipo,
+        fecha: parseFecha(valDe(r, ['FECHA', 'FE. CONTABILIZACIÓN', 'FECHA CONTABLE', 'FECHA DOC'])),
+        docCompra: docCompra, docRecibo: docRecibo,
+        factura: str(valDe(r, ['FACTURA'])),
+        competencia: str(valDe(r, ['COMPETENCIA'])),
+        motivo: str(valDe(r, ['MOTIVO'])),
+        texto: str(valDe(r, ['TEXTO'])),
+        monto: num(valDe(r, ['IMPORTE', 'MONTO', 'IMP. BRUTO', 'IMP BRUTO', 'IMPORTE BRUTO'])),
+        acreedor: str(valDe(r, ['ACREEDOR', 'N° ACREEDOR', 'COD. ACREEDOR', 'CUENTA ACREEDOR'])) || acreedorDef,
+        sucursal: str(valDe(r, ['SUCURSAL', 'CENTRO', 'SUC'])),
+        tarjeta: str(valDe(r, ['N. DE TARJETA', 'TARJETA']))
+      });
+    });
+    if (out.length) return { reconocido: true, filas: out, encabezados: encabezados };
+  }
+  return { reconocido: false, filas: [], encabezados: encabezados };
+}
+function claveCheqSap(f) { return String(f.docCompra || '') + '|' + String(f.docRecibo || ''); }
+/* Clave única de un renglón para marcarlo como Reversa (persiste). */
+function claveCheqRev(f) {
+  return String(f.acreedor || '') + '|' + String(f.docCompra || '') + '|' + String(f.docRecibo || '') + '|' +
+    String(f.fecha || '') + '|' + num(f.monto);
+}
+/* Cruce de chequeo de mercado. c: {sapComp, sapVal, comp, valija} (cada una
+   es una carga o null). Un renglón de comprobación/valija está en SAP
+   cuando coincide doc compra/pedido + doc recibo; si el monto difiere
+   más de $0.01 va a "diferencia de monto". */
+function computeChequeo(c) {
+  var sapCompMap = {}, sapValMap = {};
+  (c.sapComp ? c.sapComp.filas : []).forEach(function (f) { sapCompMap[claveCheqSap(f)] = f; });
+  (c.sapVal ? c.sapVal.filas : []).forEach(function (f) { sapValMap[claveCheqSap(f)] = f; });
+  var compensar = [], diferencia = [], pendiente = [];
+  function clasificar(filas, mapa) {
+    (filas || []).forEach(function (f) {
+      var s = mapa[claveCheqSap(f)];
+      if (!s) { pendiente.push(f); return; }
+      if (Math.abs(num(f.monto) - num(s.monto)) <= 0.01) compensar.push({ f: f, sap: s });
+      else diferencia.push({ f: f, sap: s, diferencia: num(f.monto) - num(s.monto) });
+    });
+  }
+  clasificar(c.comp ? c.comp.filas : [], sapCompMap);
+  clasificar(c.valija ? c.valija.filas : [], sapValMap);
+  function suma(arr, fn) { return arr.reduce(function (a, x) { return a + num(fn(x)); }, 0); }
+  var fechas = [];
+  ['sapComp', 'sapVal', 'comp', 'valija'].forEach(function (k) {
+    (c[k] ? c[k].filas : []).forEach(function (f) { if (f.fecha) fechas.push(f.fecha); });
+  });
+  return {
+    compensar: compensar, diferencia: diferencia, pendiente: pendiente,
+    nComp: (c.comp ? c.comp.filas.length : 0), nVal: (c.valija ? c.valija.filas.length : 0),
+    nSapComp: (c.sapComp ? c.sapComp.filas.length : 0), nSapVal: (c.sapVal ? c.sapVal.filas.length : 0),
+    totalCompensar: suma(compensar, function (x) { return x.f.monto; }),
+    totalDiferencia: suma(diferencia, function (x) { return x.diferencia; }),
+    totalPendiente: suma(pendiente, function (f) { return f.monto; }),
+    fechas: fechas,
+    haySap: !!(c.sapComp || c.sapVal)
+  };
+}
+/* Días sin registros: del día más antiguo con registros hasta AYER
+   (hoy no se cuenta, sigue en curso), sin contar los domingos. */
+function diasSinRegistros(fechasISO, refISO) {
+  var validas = (fechasISO || []).filter(function (f) { return !!f; }).sort();
+  if (!validas.length) return [];
+  var inicio = new Date(validas[0] + 'T00:00:00');
+  var hoy = new Date((refISO || hoyISO()) + 'T00:00:00');
+  var fin = new Date(hoy); fin.setDate(fin.getDate() - 1);
+  var conRegistro = {};
+  validas.forEach(function (d) { conRegistro[d] = true; });
+  var out = [];
+  for (var d = new Date(inicio); d <= fin; d.setDate(d.getDate() + 1)) {
+    if (d.getDay() === 0) continue; /* domingo: no hay chequeo */
+    var iso = isoDeFecha(d);
+    if (!conRegistro[iso]) out.push(iso);
+  }
+  return out;
+}
+/* Resumen de reversas marcadas en pendientes: cuántas y su total en $. */
+function resumenReversas(pendiente, mapa) {
+  var n = 0, total = 0;
+  (pendiente || []).forEach(function (f) {
+    if ((mapa || {})[claveCheqRev(f)]) { n++; total += num(f.monto); }
+  });
+  return { n: n, total: total };
+}
+
 /* La semana de ajustes va de LUNES a DOMINGO. Devuelve el lunes (ISO)
    de la semana que contiene la fecha dada. */
 function lunesDe(iso) {
@@ -926,14 +1218,21 @@ if (typeof module !== 'undefined' && module.exports) {
     juevesDe: juevesDe, etiquetaSemana: etiquetaSemana,
     fmtDifp: fmtDifp,
     fueraPoliticaTransf: fueraPoliticaTransf,
-    POLITICA_DIAS_MAX: POLITICA_DIAS_MAX
+    POLITICA_DIAS_MAX: POLITICA_DIAS_MAX,
+    normCol: normCol, valDe: valDe, filasArray: filasArray,
+    buscarFilaEncabezadoCheq: buscarFilaEncabezadoCheq,
+    filasDesdeEncabezado: filasDesdeEncabezado, metaCheqDe: metaCheqDe,
+    parseCheqComp: parseCheqComp, parseCheqValija: parseCheqValija,
+    parseCheqSAP: parseCheqSAP, computeChequeo: computeChequeo,
+    diasSinRegistros: diasSinRegistros, claveCheqSap: claveCheqSap,
+    claveCheqRev: claveCheqRev, resumenReversas: resumenReversas
   };
 }
 
 /* ================= UI (solo navegador) ================= */
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
-var state = { cargas: [], seguimiento: {}, perecederos: PERECEDEROS_INICIAL.slice(), clasificaciones: {} };
+var state = { cargas: [], seguimiento: {}, perecederos: PERECEDEROS_INICIAL.slice(), clasificaciones: {}, cheqReversas: {} };
 var pendientes = [];
 var tabActual = 'merma';
 var soloFPTransf = false; /* filtro del detalle por artículo de transferencias: solo fuera de política */
@@ -951,6 +1250,7 @@ function cargarEstado() {
   if (!state.cargas) state.cargas = [];
   if (!state.perecederos || !Array.isArray(state.perecederos)) state.perecederos = PERECEDEROS_INICIAL.slice();
   if (!state.clasificaciones || typeof state.clasificaciones !== 'object') state.clasificaciones = {};
+  if (!state.cheqReversas || typeof state.cheqReversas !== 'object') state.cheqReversas = {};
   if (typeof state.ajusSuc !== 'string') state.ajusSuc = null;
 }
 function guardarEstado() {
@@ -973,7 +1273,12 @@ function cortesDe(tipo) {
     .sort(function (a, b) { return (a.fechaCorte < b.fechaCorte) ? -1 : 1; });
 }
 function nombreTipo(tipo) {
-  return tipo === 'merma' ? 'Merma' : tipo === 'transf' ? 'Transferencias' : tipo === 'rot' ? 'Rotativos' : tipo === 'ajus' ? 'Ajustes JD' : 'Bloqueado';
+  return tipo === 'merma' ? 'Merma' : tipo === 'transf' ? 'Transferencias' : tipo === 'rot' ? 'Rotativos' : tipo === 'ajus' ? 'Ajustes JD' : tipo === 'cheq' ? 'Chequeo de Mercado' : 'Bloqueado';
+}
+function ultimaCargaFormato(tipo, formato) {
+  var cs = state.cargas.filter(function (c) { return c.tipo === tipo && c.formato === formato; });
+  cs.sort(function (a, b) { return (a.fechaCorte < b.fechaCorte) ? 1 : -1; });
+  return cs.length ? cs[0] : null;
 }
 
 /* ---- gráficas simples ---- */
@@ -1563,6 +1868,96 @@ function renderAjustes() {
   }), fmtDinero);
 }
 
+/* ---- render de chequeo de mercado ---- */
+function renderChequeo() {
+  var el = $('cheq-panel'), info = $('cheq-corte');
+  var cComp = ultimaCargaFormato('cheq', 'comp');
+  var cVal = ultimaCargaFormato('cheq', 'valija');
+  var cSapC = ultimaCargaFormato('cheq', 'sap-comp');
+  var cSapV = ultimaCargaFormato('cheq', 'sap-valija');
+  if (!cComp && !cVal && !cSapC && !cSapV) {
+    info.textContent = '';
+    el.innerHTML = '<p class="vacio">Aún no hay archivos de chequeo de mercado. Sube los 4 archivos arriba: SAP comprobaciones (9200183), SAP valija (9200625), Comprobación Chequeo y Valija.</p>';
+    return;
+  }
+  var p = computeChequeo({ sapComp: cSapC, sapVal: cSapV, comp: cComp, valija: cVal });
+  var partes = [];
+  if (cSapC) partes.push('SAP comprobaciones: corte ' + fmtFecha(cSapC.fechaCorte) + ' (' + cSapC.filas.length + ' registros)');
+  if (cSapV) partes.push('SAP valija: corte ' + fmtFecha(cSapV.fechaCorte) + ' (' + cSapV.filas.length + ' registros)');
+  if (cComp) partes.push('Comprobación' + (cComp.meta && cComp.meta.nombre ? ' (' + cComp.meta.nombre + ')' : '') + ': corte ' + fmtFecha(cComp.fechaCorte) + ' (' + cComp.filas.length + ' registros)');
+  if (cVal) partes.push('Valija' + (cVal.meta && cVal.meta.sucursal ? ' (suc ' + cVal.meta.sucursal + ')' : '') + ': corte ' + fmtFecha(cVal.fechaCorte) + ' (' + cVal.filas.length + ' registros)');
+  info.textContent = partes.join(' · ');
+  var html = '';
+  /* Aviso cuando faltan los SAP: sin ellos todo queda en Pendiente. */
+  if (!p.haySap) {
+    html += '<div class="alerta"><strong>Faltan los archivos SAP para el cruce.</strong> Sube el SAP de comprobaciones (9200183) y el SAP de valija (9200625) sin protección para ver qué se puede compensar. Mientras tanto, todo lo de comprobación y valija aparece en Pendiente.</div>';
+  }
+  /* Cortes SAP con formato no reconocido: mostrar los encabezados que trae. */
+  [cSapC, cSapV].forEach(function (c) {
+    if (c && c.formatoNoReconocido) {
+      html += '<div class="error"><strong>El archivo SAP ' + esc(c.nombre) + ' no trae columnas reconocibles.</strong> Encabezados que trae: ' + esc((c.encabezados || []).join(' · ')) + '. Dime los nombres de columna y lo ajusto.</div>';
+    }
+  });
+  /* 1. Días sin registros (del día más antiguo con registros hasta ayer,
+     sin contar domingos; hoy sigue en curso y no se cuenta). */
+  var diasSin = diasSinRegistros(p.fechas);
+  html += '<div class="cheq-dias"><h3 class="fp-titulo">Días sin registros</h3>';
+  if (!diasSin.length) html += '<p>Sin días sin registros en el periodo cubierto por los archivos cargados.</p>';
+  else html += '<p><strong>Sin registros ni comprobaciones:</strong> ' + diasSin.map(fmtFecha).join(', ') + '.</p>';
+  html += '<p class="hint">Días sin registros en los archivos cargados, sin contar domingos (los domingos no hay chequeo). Hoy no se cuenta, sigue en curso.</p></div>';
+  /* 2. Totales */
+  var rev = resumenReversas(p.pendiente, state.cheqReversas);
+  var pendSinRev = p.pendiente.filter(function (f) { return !state.cheqReversas[claveCheqRev(f)]; });
+  var totalPendSinRev = pendSinRev.reduce(function (a, f) { return a + num(f.monto); }, 0);
+  html += '<div class="totales">' +
+    '<div class="total-card destacado"><div class="etiqueta">Para compensar</div><div class="valor">' + fmtDinero(p.totalCompensar) + '</div><div class="sub">' + p.compensar.length + ' renglones</div></div>' +
+    '<div class="total-card"><div class="etiqueta">Diferencia de monto</div><div class="valor">' + fmtDifp(p.totalDiferencia) + '</div><div class="sub">' + p.diferencia.length + ' renglones</div></div>' +
+    '<div class="total-card"><div class="etiqueta">Pendiente por cuestionar</div><div class="valor">' + fmtDinero(totalPendSinRev) + '</div><div class="sub">' + pendSinRev.length + ' renglones (sin reversas)</div></div>' +
+    '<div class="total-card"><div class="etiqueta">Reversas</div><div class="valor">' + fmtDinero(rev.total) + '</div><div class="sub">' + rev.n + ' renglones marcados</div></div></div>';
+  /* 3. Para compensar */
+  html += '<h3>Para compensar — sí están en SAP</h3>';
+  if (!p.compensar.length) {
+    html += '<p class="hint">Nada por compensar todavía. ' + (p.haySap ? 'Ningún renglón de comprobación o valija coincide con SAP.' : 'Sube los archivos SAP para hacer el cruce.') + '</p>';
+  } else {
+    var compRows = p.compensar.map(function (x) {
+      return '<tr><td>' + fmtFecha(x.f.fecha) + '</td><td>' + esc(x.f.docCompra) + '</td><td>' + esc(x.f.docRecibo) + '</td><td>' + esc(x.f.acreedor) + '</td><td>' + esc(x.f.tipo === 'comp' ? ((x.f.factura || '') + (x.f.competencia ? ' · ' + x.f.competencia : '')) : (x.f.texto || x.f.factura || '')) + '</td><td class="num">' + fmtDinero(x.f.monto) + '</td><td>✓</td></tr>';
+    }).join('');
+    html += tablaHTML(
+      [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Factura / Texto' }, { t: 'Monto', num: true }, { t: '' }],
+      compRows, '<td>Total</td><td></td><td></td><td></td><td></td><td class="num">' + fmtDinero(p.totalCompensar) + '</td><td></td>');
+  }
+  /* 4. Diferencia de monto */
+  html += '<h3>Diferencia de monto</h3>';
+  if (!p.diferencia.length) {
+    html += '<p class="hint">Sin diferencias de monto: todos los documentos que coinciden en SAP tienen el mismo importe.</p>';
+  } else {
+    var difRows = p.diferencia.map(function (x) {
+      return '<tr><td>' + fmtFecha(x.f.fecha) + '</td><td>' + esc(x.f.docCompra) + '</td><td>' + esc(x.f.docRecibo) + '</td><td>' + esc(x.f.acreedor) + '</td><td class="num">' + fmtDinero(x.f.monto) + '</td><td class="num">' + fmtDinero(x.sap.monto) + '</td><td class="num">' + fmtDifp(x.diferencia) + '</td></tr>';
+    }).join('');
+    html += tablaHTML(
+      [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Monto comprobación', num: true }, { t: 'Monto SAP', num: true }, { t: 'Diferencia', num: true }],
+      difRows, '');
+  }
+  /* 5. Pendiente — cuestionar */
+  html += '<h3>Pendiente — cuestionar (no están en SAP)</h3>';
+  if (!p.pendiente.length) {
+    html += '<p class="hint">Nada pendiente: todo lo de comprobación y valija está en SAP.</p>';
+  } else {
+    var pendRows = p.pendiente.map(function (x) {
+      var k = claveCheqRev(x);
+      var esRev = !!state.cheqReversas[k];
+      var btn = esRev
+        ? '<span class="rev-tag">REVERSA</span> <button class="btn-rev" data-rev="' + esc(k) + '" type="button">Quitar reversa</button>'
+        : '<button class="btn-rev" data-rev="' + esc(k) + '" type="button">Marcar como Reversa</button>';
+      return '<tr><td>' + fmtFecha(x.fecha) + '</td><td>' + esc(x.docCompra) + '</td><td>' + esc(x.docRecibo) + '</td><td>' + esc(x.acreedor) + '</td><td>' + esc(x.tipo === 'comp' ? ((x.factura || '') + (x.competencia ? ' · ' + x.competencia : '')) : (x.texto || x.factura || '')) + '</td><td class="num">' + fmtDinero(x.monto) + '</td><td>' + btn + '</td></tr>';
+    }).join('');
+    html += tablaHTML(
+      [{ t: 'Fecha' }, { t: 'Doc. compra' }, { t: 'Doc. recibo' }, { t: 'Acreedor' }, { t: 'Factura / Texto' }, { t: 'Monto', num: true }, { t: 'Reversa' }],
+      pendRows, '<td>Total por cuestionar</td><td></td><td></td><td></td><td></td><td class="num">' + fmtDinero(totalPendSinRev) + '</td><td>' + rev.n + ' reversas · ' + fmtDinero(rev.total) + '</td>');
+  }
+  el.innerHTML = html;
+}
+
 function renderCargas() {
   var el = $('cargas-lista');
   if (!state.cargas.length) { el.innerHTML = '<p class="vacio">No hay cargas todavía.</p>'; return; }
@@ -1575,7 +1970,7 @@ function renderCargas() {
   }).join('');
 }
 
-function renderTodo() { renderMerma(); renderTransf(); renderBloq(); renderRotativos(); renderAjustes(); renderCargas(); }
+function renderTodo() { renderMerma(); renderTransf(); renderBloq(); renderRotativos(); renderAjustes(); renderChequeo(); renderCargas(); }
 
 /* ---- subida e importación ---- */
 function leerArchivo(file) {
@@ -1584,10 +1979,22 @@ function leerArchivo(file) {
     reader.onload = function (e) {
       try {
         var wb = XLSX.read(e.target.result, { type: 'array', cellDates: true });
-        var det = detectarTipo(wb);
+        var det = detectarTipo(wb, file.name);
         if (!det.tipo) { resolve({ nombre: file.name, error: det.error }); return; }
-        var filas = [], fechas = [], advertencia = null, resumenHoja = null;
-        if (det.tipo === 'merma') {
+        var filas = [], fechas = [], advertencia = null, resumenHoja = null, meta = null, formatoNoReconocido = false, encabezadosSap = null;
+        if (det.tipo === 'cheq' && (det.formato === 'comp' || det.formato === 'valija')) {
+          var filasCheq = filasDesdeEncabezado(wb, det.hoja, det.filaEnc);
+          meta = metaCheqDe(wb, det.hoja, det.filaEnc);
+          if (det.formato === 'comp') filas = parseCheqComp(filasCheq);
+          else filas = parseCheqValija(filasCheq, meta.sucursal);
+          fechas = filas.map(function (f) { return f.fecha; });
+        } else if (det.tipo === 'cheq') {
+          var resSap = parseCheqSAP(wb, det.formato);
+          filas = resSap.filas;
+          fechas = filas.map(function (f) { return f.fecha; });
+          if (!resSap.reconocido) { formatoNoReconocido = true; encabezadosSap = resSap.encabezados; }
+          if (det.sapAmbiguo) advertencia = 'No pude distinguir si este SAP es de comprobaciones o de valija; lo traté como ' + (det.formato === 'sap-valija' ? 'valija (9200625)' : 'comprobaciones (9200183)') + '. Si es del otro tipo, renombra el archivo con el número 9200183 o 9200625 y vuelve a subirlo.';
+        } else if (det.tipo === 'merma') {
           filas = parseMerma(filasDeHoja(wb, det.hoja));
           fechas = filas.map(function (f) { return f.fechaEntrada; });
         } else if (det.tipo === 'transf' && det.formato === 'destino') {
@@ -1615,12 +2022,13 @@ function leerArchivo(file) {
         } else {
           filas = parseBloqOriginal(filasDeHoja(wb, det.hoja));
         }
-        if (!filas.length) { resolve({ nombre: file.name, error: 'El archivo se reconoció como ' + nombreTipo(det.tipo) + ' (' + det.formato + '), pero no trae renglones con datos.' }); return; }
+        if (!filas.length && !formatoNoReconocido) { resolve({ nombre: file.name, error: 'El archivo se reconoció como ' + nombreTipo(det.tipo) + ' (' + det.formato + '), pero no trae renglones con datos.' }); return; }
         resolve({
           id: 'p' + Date.now() + Math.floor(Math.random() * 1000),
           nombre: file.name, tipo: det.tipo, formato: det.formato,
           fechaCorte: sugerirCorte(file.name, fechas),
-          filas: filas, resumenHoja: resumenHoja, advertencia: advertencia
+          filas: filas, resumenHoja: resumenHoja, advertencia: advertencia,
+          meta: meta, formatoNoReconocido: formatoNoReconocido, encabezados: encabezadosSap
         });
       } catch (err) { reject(err); }
     };
@@ -1630,6 +2038,13 @@ function leerArchivo(file) {
 }
 
 function resumenPendiente(p) {
+  if (p.tipo === 'cheq') {
+    if (p.formatoNoReconocido) return 'Formato no reconocido · encabezados: ' + (p.encabezados || []).join(', ');
+    var totCheq = p.filas.reduce(function (a, f) { return a + num(f.monto); }, 0);
+    if (p.formato === 'comp') return p.filas.length + ' comprobaciones · Total ' + fmtDinero(totCheq);
+    if (p.formato === 'valija') return p.filas.length + ' renglones de valija · Total ' + fmtDinero(totCheq);
+    return p.filas.length + ' registros SAP (' + (p.formato === 'sap-valija' ? 'valija 9200625' : 'comprobaciones 9200183') + ') · Total ' + fmtDinero(totCheq);
+  }
   if (p.tipo === 'ajus') {
     var pa = computeAjustes(p.filas);
     return pa.ajustes + ' ajustes · Neto ' + fmtDinero(pa.total) + ' · ' + pa.porSucursal.length + ' sucursales · ' + fmtFecha(pa.fechaMin) + ' – ' + fmtFecha(pa.fechaMax);
@@ -1684,10 +2099,11 @@ function importarPendiente(id) {
     id: 'c' + Date.now() + Math.floor(Math.random() * 1000),
     tipo: p.tipo, formato: p.formato, nombre: p.nombre,
     fechaCorte: fechaCorte, fechaCarga: new Date().toISOString(),
-    filas: p.filas, resumenHoja: p.resumenHoja || null, advertencia: p.advertencia || null
+    filas: p.filas, resumenHoja: p.resumenHoja || null, advertencia: p.advertencia || null,
+    meta: p.meta || null, formatoNoReconocido: !!p.formatoNoReconocido, encabezados: p.encabezados || null
   });
   // Máximo 12 cortes por tipo para no llenar el localStorage
-  ['merma', 'transf', 'bloq', 'rot', 'ajus'].forEach(function (t) {
+  ['merma', 'transf', 'bloq', 'rot', 'ajus', 'cheq'].forEach(function (t) {
     var cs = state.cargas.filter(function (c) { return c.tipo === t; })
       .sort(function (a, b) { return (a.fechaCorte < b.fechaCorte) ? -1 : 1; });
     if (cs.length > 12) {
@@ -1728,13 +2144,19 @@ function init() {
     btn.addEventListener('click', function () {
       tabActual = btn.getAttribute('data-tab');
       document.querySelectorAll('.tab').forEach(function (b) { b.classList.toggle('active', b === btn); });
-      ['merma', 'transf', 'bloq', 'rot', 'ajus', 'cargas'].forEach(function (t) { $('tab-' + t).classList.toggle('hidden', t !== tabActual); });
+      ['merma', 'transf', 'bloq', 'rot', 'ajus', 'cheq', 'cargas'].forEach(function (t) { $('tab-' + t).classList.toggle('hidden', t !== tabActual); });
       if (tabActual === 'cargas') renderCargas();
     });
   });
   document.addEventListener('click', function (e) {
     var per = e.target.closest('[data-per]');
     if (per) { togglePerecedero(per.getAttribute('data-per')); return; }
+    var rv = e.target.closest('[data-rev]');
+    if (rv) {
+      var rk = rv.getAttribute('data-rev');
+      if (state.cheqReversas[rk]) delete state.cheqReversas[rk]; else state.cheqReversas[rk] = true;
+      guardarEstado(); renderChequeo(); return;
+    }
     var as = e.target.closest('[data-ajus-suc]');
     if (as) { ajusSuc = as.getAttribute('data-ajus-suc'); state.ajusSuc = ajusSuc; guardarEstado(); renderAjustes(); return; }
     var am = e.target.closest('[data-ajus-modo]');
